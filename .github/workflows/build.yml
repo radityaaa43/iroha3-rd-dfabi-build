@@ -63,6 +63,8 @@ jobs:
         run: |
           ls -l target/release/rd-dfabi
           target/release/rd-dfabi --help
+      - name: Test rd-dfabi --features aps (offline material, validate, seal round-trip)
+        run: cargo test --release --locked -p rd-dfabi --features aps
       - uses: actions/upload-artifact@v4
         with:
           name: rd-dfabi
