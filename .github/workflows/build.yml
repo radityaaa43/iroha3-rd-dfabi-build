@@ -1,0 +1,71 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: build
+  cancel-in-progress: false
+jobs:
+  build:
+    # Private-repo hosted runner: 2 vCPU / ~7 GB RAM, so swap + 2 jobs + a light profile.
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      TOOLCHAIN: 1.93.1 # upstream rust-toolchain.toml at 071e281e
+      CARGO_BUILD_JOBS: 2
+      # Lighter release profile, applies to this build only (Cargo.toml is the unmodified source copy).
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk and add 10 GB swap
+        run: |
+          nproc; free -m; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell
+          sudo swapoff -a || true
+          if sudo fallocate -l 10G /swapfile.build && sudo chmod 600 /swapfile.build \
+             && sudo mkswap /swapfile.build && sudo swapon /swapfile.build; then
+            echo "swap ok"
+          else
+            echo "::warning::swap setup failed"
+          fi
+          free -m; swapon --show; df -h /
+      - name: Fetch Iroha 071e281e (path dependency, no submodules)
+        run: scripts/fetch-iroha.sh
+      - name: Toolchain
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal && rustup default "$TOOLCHAIN"
+      - name: Build rd-dfabi --features aps
+        run: |
+          command -v /usr/bin/time >/dev/null || sudo apt-get install -y time
+          echo "== before"; free -m; swapon --show
+          # Sampler: every 15 s keep the peak of (RAM used + swap used) and the biggest process.
+          ( peak=0
+            while sleep 15; do
+              u=$(free -m | awk '/^Mem:/{m=$3} /^Swap:/{s=$3} END{print m+s}')
+              if [ "$u" -gt "$peak" ]; then peak=$u; echo "$peak" > "$RUNNER_TEMP/peak_mb"; fi
+            done ) &
+          ( while sleep 120; do
+              echo "::group::resources $(date -u +%H:%M)"; free -m | sed -n 2,3p
+              ps -eo rss,comm --sort=-rss | head -4; df -h / | tail -1; echo "::endgroup::"
+            done ) &
+          /usr/bin/time -v cargo build --release --locked -p rd-dfabi --features aps
+          echo "== after"; free -m; swapon --show
+          echo "peak RAM+swap used (MB, 15 s sampling): $(cat "$RUNNER_TEMP/peak_mb" 2>/dev/null || echo n/a)"
+          # /usr/bin/time prints "Maximum resident set size" above = largest single process (rustc).
+      - name: Smoke
+        run: |
+          ls -l target/release/rd-dfabi
+          target/release/rd-dfabi --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rd-dfabi
+          path: target/release/rd-dfabi
+          if-no-files-found: error
+          retention-days: 7
