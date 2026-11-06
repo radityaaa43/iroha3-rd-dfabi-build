@@ -41,6 +41,14 @@ jobs:
         run: scripts/fetch-iroha.sh
       - name: Toolchain
         run: rustup toolchain install "$TOOLCHAIN" --profile minimal && rustup default "$TOOLCHAIN"
+      # decode-tx for the OPA gateway: iroha_data_model + norito only (no iroha_core). Built first because the aps
+      # build overwrites target/release/rd-dfabi.
+      - name: Test and build rd-dfabi --features decode
+        run: |
+          cargo test --release --locked -p rd-dfabi --features decode
+          cargo build --release --locked -p rd-dfabi --features decode
+          mkdir -p decode-out && cp target/release/rd-dfabi decode-out/rd-dfabi-decode
+          ls -l decode-out/rd-dfabi-decode
       - name: Build rd-dfabi --features aps
         run: |
           command -v /usr/bin/time >/dev/null || sudo apt-get install -y time
@@ -69,5 +77,11 @@ jobs:
         with:
           name: rd-dfabi
           path: target/release/rd-dfabi
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rd-dfabi-decode
+          path: decode-out/rd-dfabi-decode
           if-no-files-found: error
           retention-days: 7
