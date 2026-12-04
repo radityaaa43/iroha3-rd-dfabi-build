@@ -1,0 +1,106 @@
+name: Build upstream Iroha 3 Nexus image
+
+on:
+  workflow_dispatch:
+    inputs:
+      builder_image:
+        description: "Reviewed Rust 1.99.1 builder image (ref@sha256:digest)"
+        required: true
+        type: string
+      runtime_image:
+        description: "Reviewed compatible runtime image (ref@sha256:digest)"
+        required: true
+        type: string
+      runner:
+        description: "GitHub-hosted Linux x64 runner label (larger runner recommended)"
+        required: true
+        default: ubuntu-24.04
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: upstream-iroha3-nexus-image
+  cancel-in-progress: false
+
+env:
+  IROHA_COMMIT: 2caccd5f9f20b7a0b00cda9eed6abbe4b6e5f695
+
+jobs:
+  build-image:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 345
+    steps:
+      - name: Checkout unmodified upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: hyperledger-iroha/iroha
+          ref: ${{ env.IROHA_COMMIT }}
+          persist-credentials: false
+
+      - name: Validate source and base image inputs
+        env:
+          BUILDER_IMAGE: ${{ inputs.builder_image }}
+          RUNTIME_IMAGE: ${{ inputs.runtime_image }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$IROHA_COMMIT"
+          test -z "$(git status --porcelain)"
+          python3 scripts/validate_release_image_bases.py --builder "$BUILDER_IMAGE" --runtime "$RUNTIME_IMAGE"
+          nproc
+          free -h
+          df -h /
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${IROHA_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.34.1
+
+      - name: Build original Iroha Dockerfile
+        env:
+          BUILDER_IMAGE: ${{ inputs.builder_image }}
+          RUNTIME_IMAGE: ${{ inputs.runtime_image }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            --file Dockerfile \
+            --build-arg CONFIG_PROFILE=nexus \
+            --build-arg IROHA_RUST_BUILDER_IMAGE="$BUILDER_IMAGE" \
+            --build-arg IROHA_RUNTIME_IMAGE="$RUNTIME_IMAGE" \
+            --build-arg IROHA_GIT_COMMIT_HASH="$IROHA_COMMIT" \
+            --build-arg VERGEN_GIT_SHA="$IROHA_COMMIT" \
+            --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            --build-arg CARGO_BUILD_JOBS=1 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --tag "$IMAGE" --load .
+
+      - name: Verify image binaries and source integrity
+        run: |
+          set -euo pipefail
+          docker run --rm "$IMAGE" iroha3d --version
+          docker run --rm "$IMAGE" iroha --help
+          docker run --rm "$IMAGE" kagami localnet generate --help
+          test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$IROHA_COMMIT"
+          test -z "$(git status --porcelain)"
+
+      - name: Login and publish to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          DIGEST_REF=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          test -n "$DIGEST_REF"
+          docker buildx imagetools inspect "$DIGEST_REF"
+          {
+            echo "### Iroha 3 Nexus image (PoC)"
+            echo "Upstream commit: $IROHA_COMMIT"
+            echo "Image: `$IMAGE`"
+            echo "Pull by digest: `$DIGEST_REF`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
